@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kakunpc <15257475+kakunpc@users.noreply.github.com>
+Date: Fri, 01 Jan 2027 17:09:10 +0900
+Subject: [PATCH] Duo: keep status bar insets for panel tiles
+
+Duo tiles occupy a full panel behind the system status bar. They use
+an app handle, so the caption insets retained for ordinary freeform
+windows cannot protect toolbar controls at the top of the panel.
+
+Keep the original status bar source for standard freeform tasks that
+fill a top-edge panel of the unfolded internal display. Preserve its
+visibility and frame instead of inserting a fixed offset. Keep the
+existing caption and IME rules and leave all other tasks unchanged.
+
+Exercise both Duo geometries with and without the hinge gap, all four
+rotations, and negative cases for folded and non-tiled windows.
+
+---
+ .../android/internal/policy/DuoPanelGeometry.java  |   17 +++++++++++
+ .../internal/policy/DuoPanelGeometryTest.java      |   31 ++++++++++++++++++++
+ .../java/com/android/server/wm/InsetsPolicy.java   |   22 ++++++++++++++
+ 3 files changed, 69 insertions(+), 1 deletion(-)
+
+diff --git a/core/java/com/android/internal/policy/DuoPanelGeometry.java b/core/java/com/android/internal/policy/DuoPanelGeometry.java
+index eb16a973f15d1b3b22175d4e25faee217ffc9668..6eb98481e22fb9442058a78b67c535b5cc9d8e56 100644
+--- a/core/java/com/android/internal/policy/DuoPanelGeometry.java
++++ b/core/java/com/android/internal/policy/DuoPanelGeometry.java
+@@ -109,6 +109,23 @@ public final class DuoPanelGeometry {
+         return MODE_UNKNOWN;
+     }
+ 
++    /**
++     * Whether a task fills a whole unfolded panel along the status bar. Use display coordinates
++     * so the active edges are independent of panel order, without allocating layout arrays on
++     * every insets dispatch. In a stacked layout only the upper panel touches the bar.
++     */
++    public static boolean isStatusBarTile(Spec spec, int width, int height,
++            int left, int top, int right, int bottom) {
++        int mode = mode(spec, width, height);
++        if (mode != MODE_SPANNED && mode != MODE_GAPLESS) return false;
++        if (top != 0) return false;
++        if (width > height) {
++            return bottom == height && right - left == spec.panel
++                    && (left == 0 || right == width);
++        }
++        return left == 0 && right == width && bottom == spec.panel;
++    }
++
+     /**
+      * The rects {panel 0, panel 1, hinge} for a display of the given size and rotation (Surface.ROTATION_*).
+      * Spanned: both panels and the hinge band. Gapless: both panels and a zero-width hinge rect on the seam.
+diff --git a/core/tests/DuoPanelGeometryTests/src/com/android/internal/policy/DuoPanelGeometryTest.java b/core/tests/DuoPanelGeometryTests/src/com/android/internal/policy/DuoPanelGeometryTest.java
+index 8e0312e5ab129b1c41d58aa85497f648a82be37b..dfda1d81371c69962874d9f27fffbda85baaa8be 100644
+--- a/core/tests/DuoPanelGeometryTests/src/com/android/internal/policy/DuoPanelGeometryTest.java
++++ b/core/tests/DuoPanelGeometryTests/src/com/android/internal/policy/DuoPanelGeometryTest.java
+@@ -72,6 +72,37 @@ public class DuoPanelGeometryTest {
+         assertNull(DuoPanelGeometry.layout(null, 2754, 1892, 0));
+     }
+ 
++    @Test
++    public void statusBarTilesFollowTopEdgeInAllRotations() {
++        for (DuoPanelGeometry.Spec spec : new DuoPanelGeometry.Spec[] {D1, D2}) {
++            for (int gap : new int[] {0, spec.hinge}) {
++                int span = spec.panel * 2 + gap;
++                for (int rotation = 0; rotation < 4; rotation++) {
++                    boolean stacked = (rotation & 1) != 0;
++                    int w = stacked ? spec.height : span;
++                    int h = stacked ? span : spec.height;
++                    int[][] panels = DuoPanelGeometry.layout(spec, w, h, rotation);
++                    for (int i : new int[] {PANEL_0, PANEL_1, HINGE}) {
++                        int[] r = panels[i];
++                        assertEquals(i != HINGE && r[1] == 0, DuoPanelGeometry.isStatusBarTile(
++                                spec, w, h, r[0], r[1], r[2], r[3]));
++                    }
++                }
++            }
++        }
++    }
++
++    @Test
++    public void statusBarTilesExcludeOtherWindows() {
++        assertFalse(DuoPanelGeometry.isStatusBarTile(null, 2784, 1800, 0, 0, 1350, 1800));
++        assertFalse(DuoPanelGeometry.isStatusBarTile(D1, 1350, 1800, 0, 0, 1350, 1800));
++        assertFalse(DuoPanelGeometry.isStatusBarTile(D1, 2800, 1800, 0, 0, 1350, 1800));
++        assertFalse(DuoPanelGeometry.isStatusBarTile(D1, 2784, 1800, 0, 0, 2784, 1800));
++        assertFalse(DuoPanelGeometry.isStatusBarTile(D1, 2784, 1800, 0, 0, 1350, 900));
++        assertFalse(DuoPanelGeometry.isStatusBarTile(D1, 2784, 1800, 100, 0, 1450, 1800));
++        assertFalse(DuoPanelGeometry.isStatusBarTile(D1, 2784, 1800, 0, 48, 1350, 1800));
++    }
++
+     @Test
+     public void spannedRotation0() {
+         int[][] l = DuoPanelGeometry.layout(D2, 2754, 1892, 0);
+diff --git a/services/core/java/com/android/server/wm/InsetsPolicy.java b/services/core/java/com/android/server/wm/InsetsPolicy.java
+index 26ccb2b9e8977cc5ce29905bdb70a59eca4206ab..5dbf010c59e8c0d85424bc64b3a1d04845cc0dd1 100644
+--- a/services/core/java/com/android/server/wm/InsetsPolicy.java
++++ b/services/core/java/com/android/server/wm/InsetsPolicy.java
+@@ -19,6 +19,7 @@ package com.android.server.wm;
+ import static android.app.StatusBarManager.WINDOW_STATE_HIDDEN;
+ import static android.app.StatusBarManager.WINDOW_STATE_SHOWING;
+ import static android.app.WindowConfiguration.ACTIVITY_TYPE_STANDARD;
++import static android.app.WindowConfiguration.WINDOWING_MODE_FREEFORM;
+ import static android.app.WindowConfiguration.WINDOWING_MODE_MULTI_WINDOW;
+ import static android.app.WindowConfiguration.WINDOWING_MODE_PINNED;
+ import static android.view.InsetsSource.ID_IME;
+@@ -43,6 +44,8 @@ import android.app.StatusBarManager;
+ import android.app.WindowConfiguration;
+ import android.content.ComponentName;
+ import android.content.res.Resources;
++import android.graphics.Rect;
++import android.os.Build;
+ import android.os.Handler;
+ import android.os.IBinder;
+ import android.tracing.changelogging.TrackedField;
+@@ -68,6 +71,7 @@ import android.view.inputmethod.InputMethodManager;
+ 
+ import com.android.internal.R;
+ import com.android.internal.annotations.VisibleForTesting;
++import com.android.internal.policy.DuoPanelGeometry;
+ import com.android.server.statusbar.StatusBarManagerInternal;
+ 
+ import java.io.PrintWriter;
+@@ -457,8 +461,12 @@ class InsetsPolicy {
+         final @WindowConfiguration.WindowingMode int windowingMode = target.getWindowingMode();
+         if (WindowConfiguration.isFloating(windowingMode)
+                 || (windowingMode == WINDOWING_MODE_MULTI_WINDOW && target.isAlwaysOnTop())) {
+-            // Keep frames, caption, and IME.
++            // Duo tiles extend behind the status bar and use a handle instead of a caption.
++            // Preserve the actual source so normal visibility and frame intersection still apply.
+             int types = WindowInsets.Type.captionBar();
++            if (windowingMode == WINDOWING_MODE_FREEFORM && isDuoStatusBarTile(target)) {
++                types |= WindowInsets.Type.statusBars();
++            }
+             if (windowingMode != WINDOWING_MODE_PINNED
+                     && mDisplayContent.getImeInputTarget() instanceof WindowState imeTarget
+                     && (target == imeTarget
+@@ -477,6 +485,18 @@ class InsetsPolicy {
+         return state;
+     }
+ 
++    private boolean isDuoStatusBarTile(WindowState target) {
++        if (!mDisplayContent.isDefaultDisplay) return false;
++        final DuoPanelGeometry.Spec spec = DuoPanelGeometry.forDevice(Build.DEVICE);
++        if (spec == null) return false;
++        final Task task = target.getTask();
++        if (task == null || !task.isActivityTypeStandard()) return false;
++        final Rect display = mDisplayContent.getBounds();
++        final Rect bounds = task.getBounds();
++        return DuoPanelGeometry.isStatusBarTile(spec, display.width(), display.height(),
++                bounds.left, bounds.top, bounds.right, bounds.bottom);
++    }
++
+     @NonNull
+     private InsetsState adjustVisibilityForFakeControllingSources(
+             @NonNull InsetsState originalState) {
+-- 
+2.54.0
+
